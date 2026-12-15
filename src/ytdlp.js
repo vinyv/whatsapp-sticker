@@ -71,13 +71,16 @@ function tempCookieCopy(src) {
  * (and X as a fallback) uses COOKIES_PATH. Cookies are domain-scoped, so
  * sites that don't need them ignore them.
  * @param {string} [url] - Target URL, used to pick the cookie source
- * @returns {{ args: string[], cleanup: () => void }}
+ * @param {{ noCookies?: boolean }} [opts] - noCookies: pass no cookies at all
+ * @returns {{ args: string[], cleanup: () => void, usedCookies: boolean }}
  */
-function baseArgs(url) {
+function baseArgs(url, { noCookies = false } = {}) {
     const args = ["--no-playlist", "--no-warnings", ...JS_RUNTIME_ARGS];
     let tmp = null;
 
-    if (isXUrl(url) && X_COOKIES_FROM_BROWSER) {
+    if (noCookies) {
+        // nothing
+    } else if (isXUrl(url) && X_COOKIES_FROM_BROWSER) {
         args.push("--cookies-from-browser", X_COOKIES_FROM_BROWSER);
     } else {
         const file = isXUrl(url) && fs.existsSync(X_COOKIES_PATH) ? X_COOKIES_PATH : COOKIES_PATH;
@@ -90,7 +93,18 @@ function baseArgs(url) {
     const cleanup = () => {
         if (tmp) fs.rm(tmp, { force: true }, () => {});
     };
-    return { args, cleanup };
+    const usedCookies = args.includes("--cookies") || args.includes("--cookies-from-browser");
+    return { args, cleanup, usedCookies };
+}
+
+/**
+ * X rejects an expired/revoked login session with "Could not authenticate
+ * you", even for public posts that work fine as a guest.
+ * @param {Error & { stderr?: string }} err
+ * @returns {boolean}
+ */
+function isXAuthError(err) {
+    return /Could not authenticate you/i.test(`${err.stderr || ""}${err.message || ""}`);
 }
 
 /**
@@ -103,20 +117,34 @@ function baseArgs(url) {
  * @returns {Promise<object>} Parsed info JSON (empty object if unparseable)
  */
 async function downloadWithInfo(url, args) {
-    const base = baseArgs(url);
-    const fullArgs = [...args, ...base.args, "-j", "--no-simulate", url];
-    logger.info("Running yt-dlp:", fullArgs.join(" "));
+    const run = async (opts) => {
+        const base = baseArgs(url, opts);
+        const fullArgs = [...args, ...base.args, "-j", "--no-simulate", url];
+        logger.info("Running yt-dlp:", fullArgs.join(" "));
+        try {
+            const { stdout } = await execFileAsync(YTDLP_PATH, fullArgs, {
+                timeout: DOWNLOAD_TIMEOUT,
+                encoding: "utf8",
+                env: UTF8_ENV,
+                maxBuffer: 64 * 1024 * 1024, // info JSON can be several MB (formats list)
+            });
+            return stdout;
+        } catch (err) {
+            err.usedCookies = base.usedCookies;
+            throw err;
+        } finally {
+            base.cleanup();
+        }
+    };
 
     let stdout;
     try {
-        ({ stdout } = await execFileAsync(YTDLP_PATH, fullArgs, {
-            timeout: DOWNLOAD_TIMEOUT,
-            encoding: "utf8",
-            env: UTF8_ENV,
-            maxBuffer: 64 * 1024 * 1024, // info JSON can be several MB (formats list)
-        }));
-    } finally {
-        base.cleanup();
+        stdout = await run();
+    } catch (err) {
+        // A stale X login makes even public posts fail; retry as a guest.
+        if (!(isXUrl(url) && err.usedCookies && isXAuthError(err))) throw err;
+        logger.warn("X rejected the cookies (session expired?) - retrying without cookies. Re-export cookies-x.txt to fix.");
+        stdout = await run({ noCookies: true });
     }
 
     // -j prints one JSON object per line; take the last valid one

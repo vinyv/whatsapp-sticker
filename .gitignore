@@ -16,3 +16,4 @@ view-logs.bat
 local-worker/node_modules/
 local-worker/.env
 local-worker/worker*.log
+cookies*.bak
